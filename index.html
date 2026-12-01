@@ -165,6 +165,37 @@
     // Zones annoncees par la calculatrice elle-meme (sans les ajouts de la bibliotheque)
     nw.zonesAnnoncees = DFUse.parseMemoryDescriptor(choisie.name).segments;
     log("interface " + choisie.name);
+
+    // Toutes les zones annoncees (Flash + SRAM) : aucune lecture en dehors (une lecture
+    // a une adresse invalide fait planter et redemarrer la calculatrice).
+    var toutes = [], sram = null;
+    for (var j = 0; j < interfaces.length; j++) {
+      if (!interfaces[j].name) { continue; }
+      var segs = DFUse.parseMemoryDescriptor(interfaces[j].name).segments;
+      toutes = toutes.concat(segs);
+      if (interfaces[j].name.indexOf("@SRAM") === 0 && segs.length) { sram = segs[0]; }
+    }
+    var dansZones = function (adr, lg) {
+      for (var k = 0; k < toutes.length; k++) { if (toutes[k].start <= adr && adr + lg <= toutes[k].end) { return true; } }
+      return false;
+    };
+    var lireOrig = nw.device.do_upload.bind(nw.device);
+    nw.device.do_upload = function (taille, max) {
+      if (!dansZones(this.startAddress, max)) {
+        throw new Error("Lecture refusée hors des zones annoncées (0x" + this.startAddress.toString(16) + ") : arrêt sans rien toucher.");
+      }
+      return lireOrig(taille, max);
+    };
+
+    // Modele deduit de la RAM annoncee, pas du numero de version USB (faux sur Android).
+    var getModelOrig = Numworks.prototype.getModel;
+    nw.getModel = function () {
+      var brut = getModelOrig.call(this);
+      if (!sram) { return brut; }
+      var m = sram.start === 0x24000000 ? "0120" : (sram.start === 0x20000000 ? (brut === "0120" ? "????" : brut) : "????");
+      if (m !== brut) { log("modèle corrigé : " + brut + " → " + m + " (SRAM à 0x" + sram.start.toString(16) + ")"); }
+      return m;
+    };
     return nw;
   }
 
