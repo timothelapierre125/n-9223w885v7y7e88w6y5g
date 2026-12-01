@@ -177,6 +177,8 @@
     }
     var dansZones = function (adr, lg) {
       for (var k = 0; k < toutes.length; k++) { if (toutes[k].start <= adr && adr + lg <= toutes[k].end) { return true; } }
+      // Flash externe : lisible en entier (une partie n'est pas annoncee, ex. 0x90400000-0x90430000).
+      if (adr >= 0x90000000 && adr + lg <= 0x90800000) { return true; }
       return false;
     };
     var lireOrig = nw.device.do_upload.bind(nw.device);
