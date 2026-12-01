@@ -141,23 +141,42 @@
     return null;
   }
 
-  async function connecter(dev) {
+  // La calculatrice expose 2 interfaces : "@Flash/..." (alt 0) et "@SRAM/..." (alt 1).
+  // Le stockage des scripts est en SRAM : on n'ecrit QUE par l'interface SRAM.
+  async function connecter(dev, prefixe) {
     var DFU = WebDFU.DFU, DFUse = WebDFU.DFUse;
     var interfaces = DFU.findDeviceDfuInterfaces(dev);
     if (!interfaces.length) { throw new Error("La calculatrice n'expose pas d'interface de transfert. Est-elle sur l'écran « Calculatrice connectée » ?"); }
     var nw = new Numworks();
     await nw.__fixInterfaceNames(dev, interfaces);
-    nw.device = await nw.__connect(new DFU.Device(dev, interfaces[0]));
+    var choisie = null;
+    for (var i = 0; i < interfaces.length; i++) {
+      if (interfaces[i].name && interfaces[i].name.indexOf(prefixe) === 0) { choisie = interfaces[i]; break; }
+    }
+    if (!choisie) { throw new Error("Interface " + prefixe + " absente sur la calculatrice : rien n'est écrit."); }
+    nw.device = await nw.__connect(new DFU.Device(dev, choisie));
     if (!(nw.device instanceof DFUse.Device) || !nw.device.memoryInfo) {
       throw new Error("Protocole de la calculatrice non reconnu : rien n'est écrit.");
     }
+    // Zones annoncees par la calculatrice elle-meme (sans les ajouts de la bibliotheque)
+    nw.zonesAnnoncees = DFUse.parseMemoryDescriptor(choisie.name).segments;
+    log("interface " + choisie.name);
     return nw;
   }
 
   function zoneSure(nw, adresse, longueur) {
-    var s1 = nw.device.getSegment(adresse);
-    var s2 = nw.device.getSegment(adresse + longueur - 1);
-    return !!(s1 && s1 === s2 && s1.erasable === false && s1.writable && s1.start >= 0x20000000 && s1.end <= 0x24080000);
+    var z = nw.zonesAnnoncees || [];
+    for (var i = 0; i < z.length; i++) {
+      if (z[i].start <= adresse && adresse + longueur <= z[i].end) {
+        return z[i].erasable === false && z[i].writable === true && z[i].readable === true;
+      }
+    }
+    return false;
+  }
+
+  async function auRepos(nw) {
+    var s = await nw.device.getState();
+    if (s !== WebDFU.DFU.dfuIDLE) { log("remise au repos (état " + s + ")"); await nw.device.abortToIdle(); }
   }
 
   async function lireStockage(nw, pinfo) {
@@ -168,6 +187,7 @@
 
   async function ecrire(nw, adresse, octets) {
     if (!zoneSure(nw, adresse, octets.length)) { throw new Error("Adresse d'écriture hors de la zone autorisée : arrêt."); }
+    await auRepos(nw);
     nw.device.startAddress = adresse;
     await nw.device.do_download(nw.transferSize, octets.slice().buffer, false);
   }
@@ -219,6 +239,11 @@
     // Une tentative deja en attente (ex. presse-papiers) est remplacee par un Reessayer.
     if (enCours && !forcer) { return; }
     if (usbOccupe) { log("envoi deja en cours, attendre"); return; }
+    // Apres un echec d'ecriture, plus aucune tentative automatique : seulement Reessayer.
+    if (!forcer && localStorage.getItem("n-bloque")) {
+      etat("Envoi en pause après une erreur", "err", "Dernière erreur : " + localStorage.getItem("n-bloque") + "\nRien n'est retenté automatiquement. Touche Réessayer.");
+      return;
+    }
     var moi = ++tentative;
     enCours = true;
     $("autoriser").style.display = "none";
@@ -268,15 +293,22 @@
   }
 
   async function envoyer(dev, conv) {
-    var nw = null;
+    var nw = null, modele, pinfo;
     try {
       etat("Connexion à la calculatrice…");
-      nw = await connecter(dev);
-      var modele = nw.getModel();
-      log("modèle : " + modele);
-      if (modele === "????") { throw new Error("Modèle de calculatrice non reconnu : rien n'est écrit."); }
+      // 1) Informations systeme : lecture seule par l'interface Flash
+      var nwInfo = await connecter(dev, "@Flash");
+      try {
+        await auRepos(nwInfo);
+        modele = nwInfo.getModel();
+        log("modèle : " + modele);
+        if (modele === "????") { throw new Error("Modèle de calculatrice non reconnu : rien n'est écrit."); }
+        pinfo = await nwInfo.getPlatformInfo();
+      } finally { try { await nwInfo.device.close(); } catch (e) { /* deja ferme */ } }
 
-      var pinfo = await nw.getPlatformInfo();
+      // 2) Stockage : lecture et ecriture par l'interface SRAM uniquement
+      nw = await connecter(dev, "@SRAM");
+      await auRepos(nw);
       if (!pinfo || !pinfo.storage || !pinfo.storage.address || !pinfo.storage.size) {
         throw new Error("Impossible de trouver le stockage des scripts : rien n'est écrit.");
       }
@@ -303,9 +335,14 @@
       }
 
       etat("Envoi de resultat.py…");
-      for (var i = 0; i < plan.etapes.length; i++) {
-        await ecrire(nw, adr + plan.etapes[i].pos, plan.etapes[i].octets);
-        log("étape " + (i + 1) + "/" + plan.etapes.length + " écrite (" + plan.etapes[i].octets.length + " octets)");
+      try {
+        for (var i = 0; i < plan.etapes.length; i++) {
+          await ecrire(nw, adr + plan.etapes[i].pos, plan.etapes[i].octets);
+          log("étape " + (i + 1) + "/" + plan.etapes.length + " écrite (" + plan.etapes[i].octets.length + " octets)");
+        }
+      } catch (e) {
+        localStorage.setItem("n-bloque", messageErreur(e));
+        throw e;
       }
 
       etat("Vérification…");
@@ -315,6 +352,7 @@
         throw new Error("Vérification échouée (octet " + diff + "). Une sauvegarde du stockage d'avant est dans le téléphone (Secours > Télécharger la dernière sauvegarde).");
       }
       log("vérification OK : autres scripts identiques");
+      localStorage.removeItem("n-bloque");
       localStorage.setItem("n-dernier", empreinte($("texte").value));
       var lignes = conv.script.split("\n").filter(function (l) { return l.indexOf("print(") === 0; })
         .slice(0, 6).map(function (l) { return l.slice(7, -2).replace(/\\"/g, '"').replace(/\\\\/g, "\\"); });
