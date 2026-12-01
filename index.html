@@ -148,13 +148,17 @@
     var interfaces = DFU.findDeviceDfuInterfaces(dev);
     if (!interfaces.length) { throw new Error("La calculatrice n'expose pas d'interface de transfert. Est-elle sur l'écran « Calculatrice connectée » ?"); }
     var nw = new Numworks();
+    log("appareil : " + (dev.productName || "?") + ", ouvert=" + dev.opened + ", config=" + (dev.configuration ? dev.configuration.configurationValue : "aucune") + ", " + interfaces.length + " interface(s), noms lus=" + interfaces.map(function (i) { return i.name ? "oui" : "non"; }).join("/"));
     await nw.__fixInterfaceNames(dev, interfaces);
+    log("noms des interfaces lus");
     var choisie = null;
     for (var i = 0; i < interfaces.length; i++) {
       if (interfaces[i].name && interfaces[i].name.indexOf(prefixe) === 0) { choisie = interfaces[i]; break; }
     }
     if (!choisie) { throw new Error("Interface " + prefixe + " absente sur la calculatrice : rien n'est écrit."); }
+    log("ouverture de " + prefixe + "…");
     nw.device = await nw.__connect(new DFU.Device(dev, choisie));
+    log(prefixe + " ouverte");
     if (!(nw.device instanceof DFUse.Device) || !nw.device.memoryInfo) {
       throw new Error("Protocole de la calculatrice non reconnu : rien n'est écrit.");
     }
@@ -370,8 +374,15 @@
   }
 
   // ---------- boutons et evenements ----------
+  window.addEventListener("error", function (ev) { log("erreur page : " + ev.message); });
+  window.addEventListener("unhandledrejection", function (ev) { log("erreur non gérée : " + messageErreur(ev.reason)); });
+  if (navigator.usb) {
+    navigator.usb.addEventListener("disconnect", function (ev) { log("calculatrice DÉBRANCHÉE (" + (ev.device.productName || "?") + ")"); });
+  }
+
   $("autoriser").addEventListener("click", async function () {
     try {
+      log("ouverture de la liste des appareils");
       await navigator.usb.requestDevice({ filters: [FILTRE] });
       log("calculatrice autorisée");
       demarrer(true);
@@ -385,7 +396,7 @@
   if (navigator.usb) {
     navigator.usb.addEventListener("connect", function (ev) {
       if (ev.device.vendorId === FILTRE.vendorId && ev.device.productId === FILTRE.productId) {
-        log("calculatrice branchée"); demarrer(false);
+        log("calculatrice BRANCHÉE"); demarrer(false);
       }
     });
   }
