@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>N - Texte vers NumWorks</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#1f4e9c">
+<style>
+  :root { --bleu: #1f4e9c; --vert: #1b7f3b; --rouge: #b3261e; --gris: #5f6368; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f4f6fa; color: #1c1c1c; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.2rem; margin: 2px 0 12px; color: var(--bleu); }
+  #etat { padding: 20px 16px; border-radius: 14px; font-size: 1.5rem; font-weight: 700; line-height: 1.3;
+          background: #e8eefb; color: var(--bleu); }
+  #etat.ok { background: #e3f4e8; color: var(--vert); }
+  #etat.err { background: #fbe9e7; color: var(--rouge); }
+  #detail { font-size: 1rem; margin: 10px 2px; color: #333; white-space: pre-wrap; }
+  #apercu { display: none; font-family: ui-monospace, monospace; font-size: .95rem; background: #fff;
+            border: 1px solid #c4c9d4; border-radius: 10px; padding: 10px; white-space: pre; overflow-x: auto; }
+  button { display: block; width: 100%; font-weight: 700; border: 0; border-radius: 14px; color: #fff;
+           background: var(--bleu); margin: 12px 0; }
+  #autoriser { display: none; font-size: 1.5rem; padding: 26px 16px; }
+  #reessayer { font-size: 1rem; padding: 10px; width: auto; background: #fff; color: var(--bleu);
+               border: 2px solid var(--bleu); }
+  button:active { opacity: .8; }
+  details { margin-top: 16px; }
+  summary { font-weight: 600; cursor: pointer; padding: 6px 0; }
+  textarea { width: 100%; min-height: 7em; font-size: 1rem; padding: 10px; border-radius: 10px; border: 1px solid #c4c9d4; }
+  .options { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 8px 0; }
+  .options label { display: flex; align-items: center; gap: 6px; }
+  #journal { font-family: ui-monospace, monospace; font-size: .8rem; white-space: pre-wrap; color: var(--gris); }
+  a { color: var(--bleu); }
+</style>
+</head>
+<body>
+<main>
+  <h1>N &rarr; NumWorks</h1>
+  <div id="etat" role="status" aria-live="polite">D&eacute;marrage&hellip;</div>
+  <div id="detail"></div>
+  <button id="autoriser">Autoriser la calculatrice</button>
+  <div id="apercu"></div>
+  <button id="reessayer">R&eacute;essayer</button>
+
+  <details>
+    <summary>Secours : texte et r&eacute;glages</summary>
+    <textarea id="texte" placeholder="Texte &agrave; envoyer (modifiable, puis R&eacute;essayer)"></textarea>
+    <div class="options">
+      <label><input type="checkbox" id="accents"> Garder les accents</label>
+      <label><input type="checkbox" id="pause" checked> Pause toutes les 10 lignes</label>
+    </div>
+    <p><a href="#" id="sauvegarde">T&eacute;l&eacute;charger la derni&egrave;re sauvegarde du stockage</a></p>
+  </details>
+  <details>
+    <summary>Journal</summary>
+    <div id="journal"></div>
+  </details>
+</main>
+
+<script src="convert.js"></script>
+<script src="stockage.js"></script>
+<script src="lib-dfu.js"></script>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var LECTURE_SEULE = /[?&]lecture=1/.test(location.search);
+  var FILTRE = { vendorId: 0x0483, productId: 0xa291 };
+  var enCours = false, texteModifie = false;
+
+  // ---------- affichage ----------
+  function etat(msg, type, detail) {
+    $("etat").textContent = msg;
+    $("etat").className = type || "";
+    $("detail").textContent = detail || "";
+  }
+  function log(msg) {
+    var l = new Date().toLocaleTimeString() + "  " + msg;
+    console.log("[N] " + msg);
+    $("journal").textContent = l + "\n" + $("journal").textContent;
+  }
+  function apercu(lignes) {
+    var a = $("apercu");
+    if (!lignes) { a.style.display = "none"; return; }
+    a.textContent = lignes; a.style.display = "block";
+  }
+  function messageErreur(e) {
+    if (!e) { return "Erreur inconnue"; }
+    if (typeof e === "string") { return e; }
+    return (e.name && e.name !== "Error" ? e.name + " : " : "") + (e.message || String(e));
+  }
+
+  // ---------- reglages memorises ----------
+  ["accents", "pause"].forEach(function (id) {
+    var v = localStorage.getItem("n-" + id);
+    if (v !== null) { $(id).checked = v === "1"; }
+    $(id).addEventListener("change", function () { localStorage.setItem("n-" + id, $(id).checked ? "1" : "0"); });
+  });
+  $("texte").addEventListener("input", function () { texteModifie = true; });
+
+  // ---------- presse-papiers ----------
+  function attendreFocus() {
+    return new Promise(function (ok) {
+      if (document.hasFocus()) { ok(); return; }
+      window.addEventListener("focus", function f() { window.removeEventListener("focus", f); ok(); });
+    });
+  }
+  async function lirePressePapiers() {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      throw new Error("Ce navigateur ne permet pas de lire le presse-papiers.");
+    }
+    var perm = null;
+    try { perm = (await navigator.permissions.query({ name: "clipboard-read" })).state; } catch (e) { /* inconnu */ }
+    log("permission presse-papiers : " + (perm || "inconnue"));
+    if (perm === "prompt") {
+      etat("Autorise le presse-papiers", "", "Chrome va demander l'accès au presse-papiers : choisis « Toujours autoriser » (ou « Autoriser »). Ensuite ce sera automatique.");
+    }
+    await attendreFocus();
+    try {
+      return await navigator.clipboard.readText();
+    } catch (e) {
+      if (e && e.name === "NotAllowedError" && perm !== "denied" && !document.hasFocus()) {
+        await attendreFocus();
+        return await navigator.clipboard.readText();
+      }
+      if (perm === "denied") {
+        throw new Error("Presse-papiers bloqué pour ce site. Dans Chrome : cadenas à gauche de l'adresse > Autorisations > Presse-papiers > Autoriser. Ou colle le texte dans « Secours » puis Réessayer.");
+      }
+      throw e;
+    }
+  }
+
+  // ---------- calculatrice ----------
+  async function trouverAppareil() {
+    var liste = await navigator.usb.getDevices();
+    for (var i = 0; i < liste.length; i++) {
+      if (liste[i].vendorId === FILTRE.vendorId && liste[i].productId === FILTRE.productId) { return liste[i]; }
+    }
+    return null;
+  }
+
+  async function connecter(dev) {
+    var DFU = WebDFU.DFU, DFUse = WebDFU.DFUse;
+    var interfaces = DFU.findDeviceDfuInterfaces(dev);
+    if (!interfaces.length) { throw new Error("La calculatrice n'expose pas d'interface de transfert. Est-elle sur l'écran « Calculatrice connectée » ?"); }
+    var nw = new Numworks();
+    await nw.__fixInterfaceNames(dev, interfaces);
+    nw.device = await nw.__connect(new DFU.Device(dev, interfaces[0]));
+    if (!(nw.device instanceof DFUse.Device) || !nw.device.memoryInfo) {
+      throw new Error("Protocole de la calculatrice non reconnu : rien n'est écrit.");
+    }
+    return nw;
+  }
+
+  function zoneSure(nw, adresse, longueur) {
+    var s1 = nw.device.getSegment(adresse);
+    var s2 = nw.device.getSegment(adresse + longueur - 1);
+    return !!(s1 && s1 === s2 && s1.erasable === false && s1.writable && s1.start >= 0x20000000 && s1.end <= 0x24080000);
+  }
+
+  async function lireStockage(nw, pinfo) {
+    nw.device.startAddress = pinfo.storage.address;
+    var blob = await nw.device.do_upload(nw.transferSize, pinfo.storage.size + 8);
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  async function ecrire(nw, adresse, octets) {
+    if (!zoneSure(nw, adresse, octets.length)) { throw new Error("Adresse d'écriture hors de la zone autorisée : arrêt."); }
+    nw.device.startAddress = adresse;
+    await nw.device.do_download(nw.transferSize, octets.slice().buffer, false);
+  }
+
+  // ---------- sauvegardes (IndexedDB) ----------
+  function db() {
+    return new Promise(function (ok, ko) {
+      var r = indexedDB.open("n-numworks", 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore("sauvegardes", { keyPath: "date" }); };
+      r.onsuccess = function () { ok(r.result); };
+      r.onerror = function () { ko(r.error); };
+    });
+  }
+  async function sauvegarder(octets, info) {
+    var d = await db();
+    await new Promise(function (ok, ko) {
+      var t = d.transaction("sauvegardes", "readwrite"), s = t.objectStore("sauvegardes");
+      s.put({ date: Date.now(), info: info, octets: octets });
+      s.getAllKeys().onsuccess = function (ev) {
+        var cles = ev.target.result.sort(function (a, b) { return a - b; });
+        while (cles.length > 10) { s.delete(cles.shift()); }
+      };
+      t.oncomplete = ok; t.onerror = function () { ko(t.error); };
+    });
+  }
+  $("sauvegarde").addEventListener("click", async function (ev) {
+    ev.preventDefault();
+    try {
+      var d = await db();
+      var toutes = await new Promise(function (ok, ko) {
+        var r = d.transaction("sauvegardes").objectStore("sauvegardes").getAll();
+        r.onsuccess = function () { ok(r.result); }; r.onerror = function () { ko(r.error); };
+      });
+      if (!toutes.length) { etat("Aucune sauvegarde pour l'instant.", "err"); return; }
+      var der = toutes[toutes.length - 1];
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([der.octets]));
+      a.download = "stockage-numworks-" + new Date(der.date).toISOString().replace(/[:.]/g, "-") + ".bin";
+      document.body.appendChild(a); a.click(); a.remove();
+    } catch (e) { etat("Sauvegarde illisible", "err", messageErreur(e)); }
+  });
+
+  // ---------- flux principal ----------
+  function empreinte(s) { var h = 0; for (var i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) | 0; } return s.length + ":" + h; }
+
+  var tentative = 0, usbOccupe = false;
+
+  async function demarrer(forcer) {
+    // Une tentative deja en attente (ex. presse-papiers) est remplacee par un Reessayer.
+    if (enCours && !forcer) { return; }
+    if (usbOccupe) { log("envoi deja en cours, attendre"); return; }
+    var moi = ++tentative;
+    enCours = true;
+    $("autoriser").style.display = "none";
+    try {
+      // 1. Texte
+      var texte;
+      if (forcer && texteModifie && $("texte").value.trim()) {
+        texte = $("texte").value; log("texte pris dans la zone de secours");
+      } else {
+        etat("Lecture du presse-papiers…");
+        texte = await lirePressePapiers();
+        if (moi !== tentative) { return; }   // remplacee entre-temps
+        $("texte").value = texte || ""; texteModifie = false;
+      }
+      if (!texte || !texte.trim()) {
+        apercu(null);
+        etat("Presse-papiers vide", "err", "Rien n'a été envoyé. Copie d'abord une réponse (du texte, pas une image), puis rouvre N ou touche Réessayer.");
+        return;
+      }
+      if (!forcer && !LECTURE_SEULE && localStorage.getItem("n-dernier") === empreinte(texte)) {
+        etat("Déjà envoyé : resultat.py", "ok", "Ce texte est déjà sur la calculatrice. Touche Réessayer pour le renvoyer.");
+        return;
+      }
+
+      // 2. Script
+      var conv = Convert.texteVersScript(texte, { accents: $("accents").checked, pause: $("pause").checked ? 10 : 0 });
+      log("script : " + conv.lignes + " lignes");
+
+      // 3. Calculatrice
+      if (!navigator.usb) { throw new Error("WebUSB indisponible dans ce navigateur (il faut Chrome)."); }
+      var dev = await trouverAppareil();
+      if (!dev) {
+        etat("Calculatrice non trouvée", "", "Branche la calculatrice (écran « Calculatrice connectée »). Si c'est la première fois, touche le gros bouton pour l'autoriser.");
+        $("autoriser").style.display = "block";
+        return;
+      }
+      if (moi !== tentative || usbOccupe) { return; }
+      usbOccupe = true;
+      try { await envoyer(dev, conv); } finally { usbOccupe = false; }
+    } catch (e) {
+      if (moi !== tentative) { return; }
+      log("erreur : " + messageErreur(e));
+      etat("Erreur", "err", messageErreur(e));
+    } finally {
+      if (moi === tentative) { enCours = false; }
+    }
+  }
+
+  async function envoyer(dev, conv) {
+    var nw = null;
+    try {
+      etat("Connexion à la calculatrice…");
+      nw = await connecter(dev);
+      var modele = nw.getModel();
+      log("modèle : " + modele);
+      if (modele === "????") { throw new Error("Modèle de calculatrice non reconnu : rien n'est écrit."); }
+
+      var pinfo = await nw.getPlatformInfo();
+      if (!pinfo || !pinfo.storage || !pinfo.storage.address || !pinfo.storage.size) {
+        throw new Error("Impossible de trouver le stockage des scripts : rien n'est écrit.");
+      }
+      var adr = pinfo.storage.address, taille = pinfo.storage.size;
+      log("Epsilon " + (pinfo.version || "?") + ", mode " + (pinfo.mode || "?") + ", stockage 0x" + adr.toString(16) + " (" + taille + " octets)");
+      if (!zoneSure(nw, adr, taille + 8)) { throw new Error("Le stockage n'est pas dans la zone mémoire attendue (0x" + adr.toString(16) + ") : rien n'est écrit."); }
+
+      etat("Lecture des scripts existants…");
+      var avant = await lireStockage(nw, pinfo);
+      var an = Stockage.analyser(avant, taille);
+      log(an.records.length + " enregistrements, " + an.libre + " octets libres : " + an.records.map(function (r) { return r.nom; }).join(", "));
+      await sauvegarder(avant.slice(), { modele: modele, version: pinfo.version, adresse: adr, taille: taille });
+      log("sauvegarde enregistrée dans le téléphone");
+
+      var plan = Stockage.planifier(avant, an, conv.script);
+      log("plan : " + plan.mode + ", " + plan.etapes.length + " étape(s), " + plan.octetsRecord + " octets");
+
+      if (LECTURE_SEULE) {
+        etat("Lecture seule : tout est lisible", "ok",
+          "Modèle " + modele + ", Epsilon " + (pinfo.version || "?") + "\n" + an.records.length + " enregistrements, " + an.libre + " octets libres.\n" +
+          "L'envoi ferait : " + plan.mode + " de resultat.py.\nRien n'a été écrit.");
+        apercu(an.records.map(function (r) { return r.nom + "  (" + r.longueur + " o)"; }).join("\n"));
+        return;
+      }
+
+      etat("Envoi de resultat.py…");
+      for (var i = 0; i < plan.etapes.length; i++) {
+        await ecrire(nw, adr + plan.etapes[i].pos, plan.etapes[i].octets);
+        log("étape " + (i + 1) + "/" + plan.etapes.length + " écrite (" + plan.etapes[i].octets.length + " octets)");
+      }
+
+      etat("Vérification…");
+      var apres = await lireStockage(nw, pinfo);
+      var diff = Stockage.comparer(apres, plan.attendu);
+      if (diff !== null) {
+        throw new Error("Vérification échouée (octet " + diff + "). Une sauvegarde du stockage d'avant est dans le téléphone (Secours > Télécharger la dernière sauvegarde).");
+      }
+      log("vérification OK : autres scripts identiques");
+      localStorage.setItem("n-dernier", empreinte($("texte").value));
+      var lignes = conv.script.split("\n").filter(function (l) { return l.indexOf("print(") === 0; })
+        .slice(0, 6).map(function (l) { return l.slice(7, -2).replace(/\\"/g, '"').replace(/\\\\/g, "\\"); });
+      etat("Envoyé : resultat.py", "ok", "Sur la calculatrice : app Python > resultat.py. Les autres scripts sont intacts (vérifié).");
+      apercu(lignes.join("\n") + (conv.lignes > 6 ? "\n…" : ""));
+    } finally {
+      if (nw && nw.device) { try { await nw.device.close(); } catch (e) { /* deja ferme */ } }
+    }
+  }
+
+  // ---------- boutons et evenements ----------
+  $("autoriser").addEventListener("click", async function () {
+    try {
+      await navigator.usb.requestDevice({ filters: [FILTRE] });
+      log("calculatrice autorisée");
+      demarrer(true);
+    } catch (e) {
+      log("autorisation : " + messageErreur(e));
+      etat("Calculatrice non autorisée", "err", "Touche le bouton puis choisis la NumWorks dans la liste.");
+    }
+  });
+  $("reessayer").addEventListener("click", function () { demarrer(true); });
+
+  if (navigator.usb) {
+    navigator.usb.addEventListener("connect", function (ev) {
+      if (ev.device.vendorId === FILTRE.vendorId && ev.device.productId === FILTRE.productId) {
+        log("calculatrice branchée"); demarrer(false);
+      }
+    });
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") { demarrer(false); }
+  });
+
+  if (LECTURE_SEULE) { log("MODE LECTURE SEULE : aucune écriture"); document.querySelector("h1").textContent += " (lecture seule)"; }
+  if ("serviceWorker" in navigator) { navigator.serviceWorker.register("sw.js").catch(function () {}); }
+  demarrer(false);
+})();
+</script>
+</body>
+</html>
