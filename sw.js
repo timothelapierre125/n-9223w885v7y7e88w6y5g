@@ -1,5 +1,5 @@
 // Garde la page en cache pour qu'elle s'ouvre meme sans reseau.
-var CACHE = "n-numworks-v2";
+var CACHE = "n-numworks-v3";
 var FICHIERS = ["./", "./index.html", "./convert.js", "./stockage.js", "./lib-dfu.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
 

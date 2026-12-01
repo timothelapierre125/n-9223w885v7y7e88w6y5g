@@ -282,7 +282,13 @@
       }
       if (moi !== tentative || usbOccupe) { return; }
       usbOccupe = true;
-      try { await envoyer(dev, conv); } finally { usbOccupe = false; }
+      try { await envoyer(dev, conv); }
+      catch (e) {
+        // Toute erreur avec la calculatrice : plus de nouvelle tentative automatique.
+        if (!localStorage.getItem("n-bloque")) { localStorage.setItem("n-bloque", messageErreur(e)); }
+        throw e;
+      }
+      finally { usbOccupe = false; }
     } catch (e) {
       if (moi !== tentative) { return; }
       log("erreur : " + messageErreur(e));
