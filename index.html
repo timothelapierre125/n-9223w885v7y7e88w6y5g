@@ -66,7 +66,9 @@
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
+  var VERSION = "v7";
   var LECTURE_SEULE = /[?&]lecture=1/.test(location.search);
+  document.querySelector("h1").textContent += " · " + VERSION;
   var FILTRE = { vendorId: 0x0483, productId: 0xa291 };
   var enCours = false, texteModifie = false;
 
@@ -437,6 +439,7 @@
     if (document.visibilityState === "visible") { demarrer(false); }
   });
 
+  log("page " + VERSION);
   if (LECTURE_SEULE) { log("MODE LECTURE SEULE : aucune écriture"); document.querySelector("h1").textContent += " (lecture seule)"; }
   if ("serviceWorker" in navigator) { navigator.serviceWorker.register("sw.js").catch(function () {}); }
   demarrer(false);
